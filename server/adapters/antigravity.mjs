@@ -1,6 +1,11 @@
 // adapters/antigravity.mjs — Antigravity（agy）渠道：配额 + 本地 Token 序列
-// 配额：agy 运行时起本地 language server——从最新 cli-*.log 正则端口，POST RetrieveUserQuotaSummary。
-//       agy 不在跑 → dormant（灰 pill「未运行」，不进告警横幅）。
+// 配额：① 正在运行的 Antigravity hub（桌面版必有）在 ~/.gemini/<产品>/daemon/hub_*.json 写了端口与 CSRF
+//       令牌，带 x-codeium-csrf-token POST RetrieveUserQuotaSummary，毫秒级、不起进程；
+//       ② 没有 hub、只有命令行 agy 在跑时，退回 agy -p /usage --output-format json（只读、不发模型 prompt），
+//       每次约 9 秒并留下一个新 cli-*.log，所以至少隔 PRINT_MIN_INTERVAL 才真正跑一次。
+//       hub 与 agy 都不在 → dormant（灰 pill「未运行」，不进告警横幅）；在跑但读取失败 → 有 24 小时内的旧快照
+//       显示 stale（数据滞后），没有则 offline，都不误报 dormant。
+//       （hub 文件的做法参考 Antigravity 插件 Usage & Speed Monitor；它是 GPL，只借鉴思路，未拷贝代码。）
 // Token 序列：扫描 CLI（~/.gemini/antigravity-cli）与桌面客户端（~/.gemini/antigravity）两处
 //             conversations/*.db 的 gen_metadata 表（protobuf 编码），结合各自的
 //             brain/<cid>/.system_generated/logs/transcript.jsonl，
@@ -10,80 +15,165 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { swr, staleGate } from '../ttl.mjs';
 import { localDate } from '../scan-util.mjs';
 import { readCacheJson, writeCacheJson } from '../cache-util.mjs';
 
+const execFileP = promisify(execFile);
 const HOME = os.homedir();
-const LOG_DIR = path.join(HOME, '.gemini', 'antigravity-cli', 'log');
+const AGY_CLI = process.env.ANTIGRAVITY_CLI_PATH || path.join(HOME, '.local', 'bin', 'agy');
+const DAEMON_DIRS = ['antigravity', 'antigravity-cli', 'antigravity-ide']
+  .map((d) => path.join(HOME, '.gemini', d, 'daemon'));
+const PRINT_MIN_INTERVAL = 10 * 60_000;
 const SESSION_ROOTS = ['antigravity-cli', 'antigravity'].map((d) => path.join(HOME, '.gemini', d));
 const CACHE_FILE = fileURLToPath(new URL('../.cache/antigravity-scan.json', import.meta.url));
 const SNAPSHOT_MAX_AGE = 24 * 3600_000;
 const SCAN_DAYS = Number(process.env.AUB_SCAN_DAYS) || 110;
 
-function findPorts() {
-  let files = [];
-  try {
-    files = fs.readdirSync(LOG_DIR)
-      .filter((f) => /^cli-.*\.log$/.test(f))
-      .map((f) => ({ f, mtime: fs.statSync(path.join(LOG_DIR, f)).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime);
-  } catch { return []; }
-  const ports = [];
-  for (const { f } of files.slice(0, 3)) { // 最新 3 个日志
-    try {
-      const text = fs.readFileSync(path.join(LOG_DIR, f), 'utf8');
-      for (const m of text.matchAll(/Language server listening on random port at (\d+)/g)) {
-        const p = Number(m[1]);
-        if (!ports.includes(p)) ports.push(p);
-      }
-    } catch {}
+function quotaWindows(groups) {
+  const now = Date.now();
+  const windows = [];
+  for (const g of groups) {
+    // 接口按模型分组（Gemini Models / Claude and GPT models），各有独立的 weekly+5h 池。
+    // 平铺时必须带组名，否则 UI 出现两行一样的「7天/5小时」，且 resetDeadlines 键冲突。
+    const tag = /gemini/i.test(g.displayName || '') ? 'Gemini'
+      : /claude|gpt/i.test(g.displayName || '') ? 'Claude/GPT'
+      : (g.displayName || '').split(/\s+/)[0] || 'agy';
+    for (const b of g.buckets || []) {
+      const weekly = b.window === 'weekly';
+      const windowSec = weekly ? 7 * 86400 : 5 * 3600;
+      const resetInSec = b.resetTime ? Math.max(0, Math.round((Date.parse(b.resetTime) - now) / 1000)) : null;
+      const remaining = Number(b.remainingFraction);
+      windows.push({
+        label: `${tag} ${weekly ? '7天' : '5小时'}`,
+        windowSec,
+        usedPct: isFinite(remaining) ? Math.round((1 - remaining) * 1000) / 10 : null, // remaining → 已用
+        timePct: resetInSec != null ? Math.min(100, Math.round((1 - resetInSec / windowSec) * 100)) : null,
+        resetInSec,
+        bucket: b.displayName || b.bucketId || null,
+      });
+    }
   }
-  return ports;
+  return windows;
 }
 
-async function fetchQuotaFromLS() {
-  const ports = findPorts();
-  if (!ports.length) throw new Error('no language server port in logs');
-  for (const port of ports) {
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return true; // 没写 pid：交给请求本身去验证
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+// 进程已退出的 hub 文件会残留，跳过；同时有几个时先问最新写的。
+export function hubCandidates(dirs = DAEMON_DIRS) {
+  const found = [];
+  for (const dir of dirs) {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const name of names) {
+      if (!/^hub_.*\.json$/.test(name)) continue;
+      const file = path.join(dir, name);
+      try {
+        const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const token = String(j.csrfToken || j.csrf_token || '').trim();
+        const port = Number(j.httpPort || j.port);
+        if (!token || !(Number.isInteger(port) && port > 0 && port <= 65535)) continue;
+        if (!pidAlive(Number(j.pid))) continue;
+        found.push({ port, token, mtime: fs.statSync(file).mtimeMs });
+      } catch {} // 正在被替换或已损坏的文件
+    }
+  }
+  return found.sort((a, b) => b.mtime - a.mtime);
+}
+
+export async function fetchQuotaFromHub(dirs = DAEMON_DIRS) {
+  const hubs = hubCandidates(dirs);
+  if (!hubs.length) throw new Error('no Antigravity hub running');
+  for (const { port, token } of hubs) {
     try {
       const res = await fetch(
         `http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`,
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(500) },
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': token },
+          body: '{}',
+          signal: AbortSignal.timeout(1500),
+        },
       );
       if (!res.ok) continue;
       const j = await res.json();
-      const groups = j.response?.groups || [];
-      const now = Date.now();
-      const windows = [];
-      for (const g of groups) {
-        // 接口按模型分组（Gemini Models / Claude and GPT models），各有独立的 weekly+5h 池。
-        // 平铺时必须带组名，否则 UI 出现两行一样的「7天/5小时」，且 resetDeadlines 键冲突。
-        const tag = /gemini/i.test(g.displayName || '') ? 'Gemini'
-          : /claude|gpt/i.test(g.displayName || '') ? 'Claude/GPT'
-          : (g.displayName || '').split(/\s+/)[0] || 'agy';
-        for (const b of g.buckets || []) {
-          const weekly = b.window === 'weekly';
-          const windowSec = weekly ? 7 * 86400 : 5 * 3600;
-          const resetInSec = b.resetTime ? Math.max(0, Math.round((Date.parse(b.resetTime) - now) / 1000)) : null;
-          const remaining = Number(b.remainingFraction);
-          windows.push({
-            label: `${tag} ${weekly ? '7天' : '5小时'}`,
-            windowSec,
-            usedPct: isFinite(remaining) ? Math.round((1 - remaining) * 1000) / 10 : null, // remaining → 已用
-            timePct: resetInSec != null ? Math.min(100, Math.round((1 - resetInSec / windowSec) * 100)) : null,
-            resetInSec,
-            bucket: b.displayName || b.bucketId || null,
-          });
-        }
-      }
+      const windows = quotaWindows(j.response?.groups || []);
       if (!windows.length) continue;
-      return { windows, source: 'language-server' };
-    } catch { continue; } // 端口死了就试下一个
+      return { windows, source: 'hub' };
+    } catch { continue; } // 这个 hub 不通就试下一个
   }
-  throw new Error('agy language server unreachable');
+  throw new Error('Antigravity hub unreachable');
 }
+
+function agyRunning() {
+  try {
+    const out = execFileSync('/bin/ps', ['-ax', '-o', 'comm='], { encoding: 'utf8', timeout: 3000 });
+    return out.split('\n').some((s) => s.trim() === 'agy' || s.trim().endsWith('/agy'));
+  } catch { return false; }
+}
+
+// 两次真正启动 agy 之间至少隔 PRINT_MIN_INTERVAL，中间复用上次的原始分组重算窗口：resetTime 是绝对
+// 时间，倒计时照走。失败也记一次，否则 agy 读不出来时会变回每分钟启动一次。
+let lastPrint = null; // { ts, groups } 或 { ts, error }
+
+export async function fetchQuotaFromPrint(run = runAgyUsage) {
+  if (lastPrint && Date.now() - lastPrint.ts < PRINT_MIN_INTERVAL) {
+    if (lastPrint.error) throw lastPrint.error;
+    return { windows: quotaWindows(lastPrint.groups), source: 'cli-print' };
+  }
+  try {
+    const groups = await run();
+    lastPrint = { ts: Date.now(), groups };
+    return { windows: quotaWindows(groups), source: 'cli-print' };
+  } catch (error) {
+    lastPrint = { ts: Date.now(), error };
+    throw error;
+  }
+}
+
+export function resetPrintThrottle() { lastPrint = null; } // 测试用
+
+async function runAgyUsage() {
+  // 未登录时 agy 可能想开浏览器走登录：用一个只装了 false 的目录顶在 PATH 最前面，让它开不了。
+  const noBrowser = fs.mkdtempSync(path.join(os.tmpdir(), 'aub-agy-'));
+  try {
+    fs.symlinkSync('/usr/bin/false', path.join(noBrowser, 'open'));
+    fs.symlinkSync('/usr/bin/false', path.join(noBrowser, 'xdg-open'));
+    const { stdout } = await execFileP(AGY_CLI, ['-p', '/usage', '--output-format', 'json'], {
+      timeout: 90_000,
+      maxBuffer: 1024 * 1024,
+      env: {
+        ...process.env,
+        PATH: `${noBrowser}:${process.env.PATH || '/usr/bin:/bin'}`,
+        AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+        BROWSER: '/usr/bin/false',
+      },
+    });
+    const j = JSON.parse(stdout);
+    if (j.status !== 'SUCCESS' || j.command?.name !== 'usage') throw new Error('agy usage report failed');
+    const groups = j.command?.data?.groups || [];
+    if (!quotaWindows(groups).length) throw new Error('agy usage report: no windows');
+    return groups;
+  } finally {
+    fs.rmSync(noBrowser, { recursive: true, force: true });
+  }
+}
+
+async function fetchQuota() {
+  try {
+    return await fetchQuotaFromHub();
+  } catch (e) {
+    if (!agyRunning()) throw e;
+    return fetchQuotaFromPrint();
+  }
+}
+
+const antigravityRunning = () => hubCandidates().length > 0 || agyRunning();
 
 // ---- Token 序列扫描：解析 gen_metadata Protobuf 与 transcript 日志 ----
 
@@ -379,7 +469,7 @@ async function scan(archive) {
 export function createAntigravityAdapter({ archive } = {}) {
   const rowsCache = swr(5 * 60_000, async () => scan(archive));
   let lastScanMs = 0, lastScanOk = 0;
-  const gate = staleGate(60_000, SNAPSHOT_MAX_AGE, fetchQuotaFromLS);
+  const gate = staleGate(60_000, SNAPSHOT_MAX_AGE, fetchQuota);
   let lastOk = 0, lastLatency = 0;
 
   return {
@@ -398,13 +488,19 @@ export function createAntigravityAdapter({ archive } = {}) {
         const base = { kind: 'windows', windows: r.data.windows, source: r.data.source };
         if (r.stale) {
           const h = Math.round(r.ageMs / 3600000);
-          return { ...base, status: 'dormant', note: `agy 未运行 · 数据为 ${h < 1 ? '1 小时内' : h + ' 小时前'}采集` };
+          const age = `数据为 ${h < 1 ? '1 小时内' : h + ' 小时前'}采集`;
+          return antigravityRunning()
+            ? { ...base, status: 'stale', note: `Antigravity 已运行，但配额读取失败 · ${age}` }
+            : { ...base, status: 'dormant', note: `Antigravity 未运行 · ${age}` };
         }
         lastOk = Date.now();
         return { ...base, status: 'online' };
       } catch {
-        // agy 没在跑是常态，不算异常
-        return { status: 'dormant', kind: 'windows', windows: [], note: 'agy 运行时自动采集' };
+        if (antigravityRunning()) {
+          return { status: 'offline', kind: 'windows', windows: [], note: 'Antigravity 已运行，但配额读取失败' };
+        }
+        // Antigravity 没在跑是常态，不算异常
+        return { status: 'dormant', kind: 'windows', windows: [], note: 'Antigravity 运行时自动采集' };
       }
     },
     async usageRows() {
