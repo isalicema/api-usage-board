@@ -44,6 +44,33 @@ async function fetchQuotaOnce(token) {
   return { res, latencyMs };
 }
 
+// usages 接口响应 → 配额窗口。
+// 注意：用量为 0 时接口不返回 used 字段（只有 limit / remaining），要用 limit - remaining 算。
+export function quotaWindows(j, now = Date.now()) {
+  const mk = (label, windowSec, { limit, used, remaining, resetTime }) => {
+    const l = Number(limit), u = used != null ? Number(used) : l - Number(remaining);
+    const resetInSec = Math.max(0, Math.round((Date.parse(resetTime) - now) / 1000));
+    return {
+      label, windowSec,
+      usedPct: l > 0 && Number.isFinite(u) ? Math.round((u / l) * 1000) / 10 : null,
+      timePct: windowSec ? Math.min(100, Math.round((1 - resetInSec / windowSec) * 100)) : null,
+      resetInSec,
+    };
+  };
+  const windows = [];
+  // 5 小时窗口：limits[] 里 duration=300 MINUTE
+  for (const it of j.limits || []) {
+    if (it.window?.duration === 300 && String(it.window?.timeUnit || '').includes('MINUTE')) {
+      windows.push(mk('5小时', 300 * 60, it.detail));
+    }
+  }
+  // 周窗口：顶层 usage（resetTime 约 7 天后）
+  if (j.usage && j.usage.limit != null) {
+    windows.push(mk('7天', 7 * 86400, j.usage));
+  }
+  return windows;
+}
+
 async function fetchQuotaRaw() {
   if (TEST_MODE && ++testCalls > TEST_FAIL_AFTER) throw new Error('simulated failure (AUB_TEST_KIMI_FAIL_AFTER)');
   let token = readAccessToken();
@@ -57,30 +84,7 @@ async function fetchQuotaRaw() {
     }
   }
   if (!res.ok) throw new Error(`kimi usages HTTP ${res.status}`);
-  const j = await res.json();
-  const now = Date.now();
-  const mk = (label, windowSec, limit, used, resetTime) => {
-    const l = Number(limit), u = Number(used);
-    const resetInSec = Math.max(0, Math.round((Date.parse(resetTime) - now) / 1000));
-    return {
-      label, windowSec,
-      usedPct: l > 0 ? Math.round((u / l) * 1000) / 10 : null,
-      timePct: windowSec ? Math.min(100, Math.round((1 - resetInSec / windowSec) * 100)) : null,
-      resetInSec,
-    };
-  };
-  const windows = [];
-  // 5 小时窗口：limits[] 里 duration=300 MINUTE
-  for (const it of j.limits || []) {
-    if (it.window?.duration === 300 && String(it.window?.timeUnit || '').includes('MINUTE')) {
-      windows.push(mk('5小时', 300 * 60, it.detail.limit, it.detail.used, it.detail.resetTime));
-    }
-  }
-  // 周窗口：顶层 usage（resetTime 约 7 天后）
-  if (j.usage && j.usage.limit != null) {
-    windows.push(mk('7天', 7 * 86400, j.usage.limit, j.usage.used, j.usage.resetTime));
-  }
-  return { windows, latencyMs };
+  return { windows: quotaWindows(await res.json()), latencyMs };
 }
 
 function listWireFiles() {
