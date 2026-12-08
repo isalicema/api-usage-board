@@ -123,6 +123,9 @@ export function createArchive({ file = ARCHIVE_FILE, cacheDir = CACHE_DIR, flush
     return dirty ? flush() : true;
   }
 
+  // 某渠道归档行的副本（供适配器做升级迁移时挑选）
+  const rows = (channel) => Object.values(load().ch[channel] || {}).map((r) => ({ ...r }));
+
   function drop(channel, date) { // 人工修正：删某渠道某天的归档
     const d = load(), arch = d.ch[channel] || {}; let n = 0;
     for (const [k, a] of Object.entries(arch)) if (a.date === date) { delete arch[k]; n++; }
@@ -137,5 +140,5 @@ export function createArchive({ file = ARCHIVE_FILE, cacheDir = CACHE_DIR, flush
     }));
   }
   load(); // 立刻加载：首次创建时要趁渠道还没改写缓存，把升级前的历史行收进来（见 seedFromCaches）
-  return { merge, rekey, flush, drop, stats, _data: () => load() };
+  return { merge, rekey, rows, flush, drop, stats, _data: () => load() };
 }

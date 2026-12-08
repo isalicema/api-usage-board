@@ -5,10 +5,12 @@
 //   subscription_tier_display 区分「付费档 0%」与「免费档」——付费档且账单周期正在进行 → 缺省按 0% 显示；
 //   免费档才走下面的 429 日志近似。请求带 x-xai-token-auth: xai-grok-cli（CLI 自己的头，缺它同一路径可能返回企业额度表单）。
 //   兜底：直连失败读 ~/.grok/logs/unified.jsonl 最新「billing: fetched credits config」。
-// Token 序列：~/.grok/sessions/*/*/updates.jsonl 的 params._meta.totalTokens。
-//   语义实测（2026-08-19）：是上下文体积快照——每轮内随流式增长、跨轮回落（非单调），
-//   既不是累计也不是增量。近似口径：回落点（或 EOF）为轮边界，取每轮末值求和
-//   （≈ 每轮重发的上下文 token 总量，偏高但量级正确）。增量扫描，缓存 server/.cache/grok-scan.json。
+// Token 序列：~/.grok/sessions/*/*/updates.jsonl。
+//   优先用每轮结束（turn_completed）的 params.update.usage：逐轮增量、按模型分；inputTokens 含缓存读写
+//   （这里拆成 input / cacheRead / cacheWrite），outputTokens 已含推理。进行中的一轮要结束后才入账。
+//   整个会话一条这种记录都没有时（第一轮还没结束，或 CLI 版本不写它），退回 _meta.totalTokens 估算：
+//   它是上下文体积快照，按回落点分轮取峰值求和，明显偏低。
+//   按文件各存各的行（文件被重写就整份重算），缓存 server/.cache/grok-scan.json。
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -173,16 +175,57 @@ function fetchFromLog() {
   throw new Error('no billing config in grok log');
 }
 
-// Token 序列扫描（轮边界近似，见文件头注释）
-function scan() {
+const NUMS = ['input', 'output', 'cacheRead', 'cacheWrite'];
+function addRow(rows, date, model, cwd, add) {
+  const k = `${date}|${model}|${cwd || ''}`;
+  const row = rows[k] || (rows[k] = { date, model, cwd: cwd || null, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  for (const n of NUMS) row[n] += add[n] || 0;
+}
+
+// 一行记录累加进某个文件的状态：rows=逐轮用量，est/cur=快照估算（没有逐轮用量时才用），days=出现过数据的日期
+function ingest(f, line, cwd) {
+  if (!line.includes('totalTokens') && !line.includes('inputTokens')) return;
+  let j;
+  try { j = JSON.parse(line); } catch { return; }
+  if (!j.timestamp) return;
+  const ms = j.timestamp > 1e12 ? j.timestamp : j.timestamp * 1000;
+  const date = localDate(ms);
+  const tok = j.params?._meta?.totalTokens ?? j.params?.update?._meta?.totalTokens;
+  if (tok != null) {
+    f.days[date] = 1;
+    if (f.cur && tok < f.cur.k) addRow(f.est, localDate(f.cur.t), 'grok', cwd, { input: f.cur.k }); // 轮边界：回落
+    f.cur = { k: tok, t: ms };
+  }
+  const u = j.params?.update?.usage;
+  if (u?.inputTokens == null) return;
+  f.days[date] = 1;
+  const by = u.modelUsage && Object.keys(u.modelUsage).length ? u.modelUsage : { grok: u };
+  for (const [model, v] of Object.entries(by)) {
+    const cacheRead = v.cachedReadTokens || 0, cacheWrite = v.cacheCreationTokens || 0;
+    addRow(f.rows, date, model, cwd, { input: Math.max(0, (v.inputTokens || 0) - cacheRead - cacheWrite), output: v.outputTokens || 0, cacheRead, cacheWrite });
+  }
+}
+
+// 升级迁移（一次性）：旧版归档里的 'grok' 行是快照估算。现存会话能重新算出的「日期 + 目录」删掉旧行，
+// 由本次扫描结果重新入账；会话已删除、或超出扫描窗口的日期保留旧估值。
+function migrateArchive(archive, files, keepAfter) {
+  if (!archive) return;
+  const old = archive.rows('grok').filter((r) => r.model === 'grok');
+  if (old.length && !files.length) return; // 一个会话都没读到（目录暂时不可读等）：下次再迁，别先记成已完成
+  const covered = new Set();
+  for (const f of files) for (const d of Object.keys(f.days)) if (d >= keepAfter) covered.add(`${d}|${f.cwd || ''}`);
+  archive.rekey('grok', [{ id: 'turn-usage', remove: old.filter((r) => covered.has(`${r.date}|${r.cwd || ''}`)), add: [] }]);
+}
+
+// Token 序列扫描（见文件头注释）
+export function scan({ sessionsDir = path.join(GROK_DIR, 'sessions'), cacheFile = CACHE_FILE, archive } = {}) {
   const cache = (() => {
     try {
-      const c = readCacheJson(CACHE_FILE);
-      if (c.v !== 2) throw new Error('v1→v2: rows 增加 cwd 维度，全量重扫');
+      const c = readCacheJson(cacheFile);
+      if (c.v !== 3) throw new Error('v2→v3: 改用逐轮用量记录，全量重扫');
       return c;
-    } catch { return { v: 2, files: {}, rows: {} }; }
+    } catch { return { v: 3, files: {}, rows: {} }; }
   })();
-  const sessionsDir = path.join(GROK_DIR, 'sessions');
   const files = [];
   const cutoff = Date.now() - SCAN_DAYS * 86400000;
   let projects = [];
@@ -203,46 +246,30 @@ function scan() {
 
   const keepAfter = localDate(Date.now() - SCAN_DAYS * 86400000);
   for (const f of files) {
-    const rec = cache.files[f.path];
-    const fresh = !(rec && rec.size <= f.size); // 文件变小视为重写：全量重扫且重置发射状态
-    const offset = fresh ? 0 : rec.offset;
-    if (offset >= f.size) { if (rec) rec.size = f.size; continue; }
-    const r = fresh ? (cache.files[f.path] = {}) : rec;
-    // 状态跨增量边界保持：turnSum（已完结轮累计）/curMax（当前轮峰值）/emitted（已入账总量）
-    let turnSum = r.turnSum || 0, curMax = r.curMax || 0, lastTs = r.lastTs || 0;
-    r.offset = readNewLines(f.path, offset, (line) => {
-      if (!line.includes('totalTokens')) return;
-      let j;
-      try { j = JSON.parse(line); } catch { return; }
-      const tok = j.params?._meta?.totalTokens ?? j.params?.update?._meta?.totalTokens;
-      const ts = j.timestamp;
-      if (tok == null || !ts) return;
-      const ms = ts > 1e12 ? ts : ts * 1000;
-      if (tok < curMax) { turnSum += curMax; curMax = tok; } // 轮边界：回落
-      else curMax = tok;
-      lastTs = ms;
-    });
-    // EOF 入账在途轮：只记增量（turnSum+curMax − 已发射），避免增量重扫重复计
-    const total = turnSum + curMax;
-    const pending = total - (r.emitted || 0);
-    if (pending > 0 && lastTs) {
-      const date = localDate(lastTs);
-      if (date >= keepAfter) {
-        const key = `${date}|${f.cwd || ''}`;
-        const row = cache.rows[key] || (cache.rows[key] = { date, model: 'grok', cwd: f.cwd || null, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-        row.input += pending;
-      }
-      r.emitted = total;
-    }
-    r.turnSum = turnSum; r.curMax = curMax; r.lastTs = lastTs; r.size = f.size;
+    let r = cache.files[f.path];
+    if (!(r && r.size <= f.size)) r = cache.files[f.path] = { offset: 0, cwd: f.cwd, rows: {}, est: {}, cur: null, days: {} }; // 文件变小视为重写
+    if (r.offset < f.size) r.offset = readNewLines(f.path, r.offset, (line) => ingest(r, line, f.cwd));
+    r.size = f.size;
   }
-  for (const k of Object.keys(cache.rows)) if (cache.rows[k].date < keepAfter) delete cache.rows[k];
   for (const p of Object.keys(cache.files)) if (!files.some((f) => f.path === p)) delete cache.files[p];
+
+  const out = {};
+  for (const f of Object.values(cache.files)) {
+    let rows = Object.values(f.rows);
+    if (!rows.length) {
+      const est = structuredClone(f.est);
+      if (f.cur) addRow(est, localDate(f.cur.t), 'grok', f.cwd, { input: f.cur.k }); // 当前轮
+      rows = Object.values(est);
+    }
+    for (const r of rows) if (r.date >= keepAfter) addRow(out, r.date, r.model, r.cwd, r);
+  }
+  cache.rows = out; // 顶层 rows 供归档首次播种读取
   try {
-    fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true });
-    writeCacheJson(CACHE_FILE, cache);
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    writeCacheJson(cacheFile, cache);
   } catch {}
-  return Object.values(cache.rows);
+  migrateArchive(archive, Object.values(cache.files), keepAfter);
+  return Object.values(out);
 }
 
 // 配额降级链：直连（本机令牌有效才试）→ 日志兜底（仅当账单周期未结束）→ 抛错。
@@ -257,9 +284,9 @@ export async function quotaChain(d = defaultChainDeps) {
   try { return d.fetchFromLog(); } catch { throw directErr; }
 }
 
-export function createGrokAdapter() {
+export function createGrokAdapter({ archive } = {}) {
   const gate = staleGate(60_000, 30 * 60_000, () => quotaChain());
-  const rowsCache = swr(5 * 60_000, async () => scan());
+  const rowsCache = swr(5 * 60_000, async () => scan({ archive }));
   let lastOk = 0, lastLatency = 0;
 
   return {
