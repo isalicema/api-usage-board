@@ -1,6 +1,6 @@
 // Grok Build token：逐轮用量记录、快照估算兜底、旧归档升级迁移。数值均为合成数据。运行：node server/tools/tests/grok-usage.test.mjs
 import assert from 'node:assert/strict'; import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
-const { scan } = await import(new URL('../../adapters/grok.mjs', import.meta.url).href);
+const { scan, scanDesktop, DESKTOP_CWD } = await import(new URL('../../adapters/grok.mjs', import.meta.url).href);
 const { createArchive } = await import(new URL('../../history-archive.mjs', import.meta.url).href);
 
 const D = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-usage-'));
@@ -61,4 +61,23 @@ const sum = (rows, f = () => true) => rows.filter(f).reduce((s, r) => s + r.inpu
   e.write('/p/demo', 's1', [snap(10, 50), turn(10, 1000, 0, 0)]);
   assert.equal(sum(a.merge('grok', e.run(a))), 1000);
 }
-console.log('Grok 用量测试通过: 逐轮记录/快照兜底/升级迁移/延后迁移');
+{
+  // 桌面版：后台日志一行一次请求
+  const log = path.join(D, 'daemon.log'), dc = path.join(D, 'desktop.json');
+  const at = (ms) => new Date(ms).toISOString();
+  const req = (ms, inp, cr, out, model = 'grok-4.7') => `${at(ms)} DEBUG Setting token details for client token ring meta={modelName: "${model}", usedTokens: ${inp + out}, maxTokens: 256000, inputTokens: ${inp}, outputTokens: ${out}, cacheReadTokens: ${cr}, cacheWriteTokens: 0}`;
+  const now = Date.now();
+  const desk = () => scanDesktop({ logFile: log, cacheFile: dc }).reduce((s, r) => ({ input: s.input + r.input, cacheRead: s.cacheRead + r.cacheRead, output: s.output + r.output }), { input: 0, cacheRead: 0, output: 0 });
+  assert.deepEqual(desk(), { input: 0, cacheRead: 0, output: 0 }, '没有日志时为空');
+  fs.writeFileSync(log, [`${at(now)} INFO [rpc] other line`, req(now, 1000, 800, 10), req(now + 1000, 2000, 1500, 20)].join('\n') + '\n');
+  assert.deepEqual(desk(), { input: 700, cacheRead: 2300, output: 30 }, '缓存从输入里拆出');
+  assert.deepEqual(desk(), { input: 700, cacheRead: 2300, output: 30 }, '重复扫描不重复计');
+  fs.appendFileSync(log, req(now + 2000, 100, 0, 1) + '\n' + req(now + 3000, 50, 0, 5).slice(0, 60));
+  assert.deepEqual(desk(), { input: 800, cacheRead: 2300, output: 31 }, '只增量读完整的行');
+  fs.writeFileSync(log, req(now + 2000, 100, 0, 1) + '\n' + req(now + 4000, 10, 0, 2) + '\n');
+  assert.deepEqual(desk(), { input: 810, cacheRead: 2300, output: 33 }, '日志被清空重写：旧记录保留，重复行不再计');
+  fs.rmSync(log);
+  assert.deepEqual(desk(), { input: 810, cacheRead: 2300, output: 33 }, '日志删除后数字不丢');
+  assert.equal(scanDesktop({ logFile: log, cacheFile: dc })[0].cwd, DESKTOP_CWD);
+}
+console.log('Grok 用量测试通过: 逐轮记录/快照兜底/升级迁移/延后迁移/桌面版日志');

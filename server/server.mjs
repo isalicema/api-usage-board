@@ -301,7 +301,7 @@ async function apiCostSummary({ days }) {
         .sort((x, y) => y.cost - x.cost).slice(0, 5),
       subscription: sub ? { ...sub, monthlyUSD: Math.round(monthlyUSD * 100) / 100 } : null,
       roi: sub && monthlyUSD > 0 ? Math.round((equiv / periodCost) * 10) / 10 : null,
-      note: a.id === 'grok' ? '仅终端版本地会话' : a.id === 'deepseek' ? '按量计费 · 实付以余额扣减（CNY）为准' : a.id === 'gemini' ? '按量计费 · 刊例价估算' : undefined,
+      note: a.id === 'grok' ? '终端版与桌面版本地记录' : a.id === 'deepseek' ? '按量计费 · 实付以余额扣减（CNY）为准' : a.id === 'gemini' ? '按量计费 · 刊例价估算' : undefined,
       priced: allPriced,
     };
   });

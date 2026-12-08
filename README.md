@@ -102,7 +102,8 @@ nohup "/path/to/api-usage-board/serve.command" >> ~/Library/Logs/api-usage-board
 - Claude/Codex 的配额直连走的是未公开接口（跟随官方客户端行为），可能随时漂移；都有降级链（直连失败→旧方案→offline），不会直接报错
 - Antigravity **配额**要 Antigravity 在运行才查得到，不跑则显示"未运行"：开着桌面版时直接问它的本地服务，随看板实时刷新；只开了命令行 agy 时要启动一次 `agy -p /usage` 来查（每次约 9 秒），所以最多每 10 分钟更新一次；**Token 用量**从 CLI（`~/.gemini/antigravity-cli`）和桌面客户端（`~/.gemini/antigravity`）两处本地会话库解析，跟 agy 是否运行无关（社区 PR #1 贡献）；旧格式 `.pb` 会话读不了
 - 从旧版升级：旧版漏算桌面客户端用量，跨天的 CLI 会话也可能记错日期。升级后首次扫描会自动补算，并把历史归档里记错日期的部分挪到正确日期（不重复计数），所以一些历史日期的数字会变；迁移前的归档另存为 `server/data/history-archive.json.pre-rekey`。自动迁移依赖旧版的扫描缓存：升级前如果删掉过 `server/.cache/` 里的 Antigravity 缓存和备份，迁移不会发生，部分日期可能重复计数，需要停掉服务后用 `archive.mjs drop` 清掉受影响的日期再重扫（现有会话文件复现不出的旧数据会一起清掉）
-- Grok Build 的 token 只统计终端版（`grok`）：读本地会话里每轮结束时记录的用量，进行中的一轮要结束后才计入；会话里没有这种记录时退回上下文快照估算（明显偏低）。桌面版 Grok Build 目前不统计（本地会话库里没有看到逐次用量）
+- Grok Build 终端版（`grok`）的 token：读本地会话里每轮结束时记录的用量，进行中的一轮要结束后才计入；会话里没有这种记录时退回上下文快照估算（明显偏低）
+- Grok Build 桌面版的 token：读它后台日志（`~/.grok/agent-host-daemon/daemon.log`）里每次请求的用量行，只取时间、模型名和 token 数。升级后会补上日志里还留着的历史；日志里没有目录信息，按项目统一记为「Grok Build 桌面版」。那是一份调试日志，客户端改了格式或不再写时，桌面版数字会停止增长而不报错。目前只在 macOS 上验证过
 - 从旧版升级（Grok）：旧版用上下文快照估算 Grok 用量，明显偏低。升级后首次扫描会自动把现存会话覆盖到的日期换成逐轮记录的数字，历史数字会明显变大；会话已删除或超出 95 天扫描窗口的日期保留旧估值。迁移前的归档可在 `server/data/` 的备份里找到（`history-archive.json.pre-rekey` 或按日期的 `.bak-*`）
 - Cursor 没有本地干净日志：在 Token 用量 tab 的 Coding Agent 面板里占位（标「仅配额 · 见 Dashboard」），不进趋势/费用
 - Grok Bot（Sand 架构）：**配额**优先通过 Cursor 凭证接口请求，网络异常或凭证过期时自动回退读取桌面客户端本地切片（`weekly-usage.cache`，过期标记 stale 并提示离线）；**Token 用量**支持通过本地会话切片（`transcript.replicas`）进行会话文本估算（去重累加，仅本地可见部分，暂不进费用估值与订阅回报）

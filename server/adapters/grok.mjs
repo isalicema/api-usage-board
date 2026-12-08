@@ -11,6 +11,10 @@
 //   整个会话一条这种记录都没有时（第一轮还没结束，或 CLI 版本不写它），退回 _meta.totalTokens 估算：
 //   它是上下文体积快照，按回落点分轮取峰值求和，明显偏低。
 //   按文件各存各的行（文件被重写就整份重算），缓存 server/.cache/grok-scan.json。
+//   以上是终端版。桌面版 Grok Build 的会话库里没有用量，在 ~/.grok/agent-host-daemon/daemon.log，
+//   每次模型请求一行 DEBUG「Setting token details for client token ring」（inputTokens 含缓存，时间为 UTC）。
+//   只取时间、模型名和 token 数；行里没有目录，按项目统一记为「Grok Build 桌面版」。逐条记录存
+//   .cache/grok-desktop.json 并按内容去重，日志被清空或轮转也不丢、不重复计。属调试日志：客户端改格式后会静默停记。
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -272,6 +276,53 @@ export function scan({ sessionsDir = path.join(GROK_DIR, 'sessions'), cacheFile 
   return Object.values(out);
 }
 
+// ---- 桌面版 Grok Build（见文件头注释）----
+const DESKTOP_LOG = path.join(GROK_DIR, 'agent-host-daemon', 'daemon.log');
+const DESKTOP_CACHE_FILE = fileURLToPath(new URL('../.cache/grok-desktop.json', import.meta.url));
+export const DESKTOP_CWD = 'Grok Build 桌面版';
+
+export function parseDesktopLine(line) {
+  if (line.indexOf('Setting token details for client token ring') < 0) return null;
+  const t = Date.parse(line.slice(0, line.indexOf(' ')));
+  const num = (k) => Number((line.match(new RegExp(`\\b${k}: (\\d+)`)) || [])[1] || 0);
+  const input = num('inputTokens'), output = num('outputTokens'), cacheRead = num('cacheReadTokens'), cacheWrite = num('cacheWriteTokens');
+  if (!t || !(input + output)) return null;
+  const model = (line.match(/\bmodelName: "([^"]+)"/) || [])[1] || 'grok';
+  return { t, model, input: Math.max(0, input - cacheRead - cacheWrite), cacheRead, cacheWrite, output };
+}
+
+export function scanDesktop({ logFile = DESKTOP_LOG, cacheFile = DESKTOP_CACHE_FILE } = {}) {
+  const cache = (() => {
+    try {
+      const c = readCacheJson(cacheFile);
+      if (c.v !== 1) throw new Error('version');
+      return c;
+    } catch { return { v: 1, offset: 0, ino: 0, recs: {} }; }
+  })();
+  const keepAfter = localDate(Date.now() - SCAN_DAYS * 86400000);
+  try {
+    const st = fs.statSync(logFile);
+    if (st.ino !== cache.ino || st.size < cache.offset) cache.offset = 0; // 换了文件或被清空：从头读，靠去重防重复
+    cache.ino = st.ino;
+    cache.offset = readNewLines(logFile, cache.offset, (line) => {
+      const r = parseDesktopLine(line);
+      if (r) cache.recs[`${r.t}|${r.model}|${r.input}|${r.cacheRead}|${r.output}`] = r;
+    });
+  } catch { /* 没装桌面版，或日志暂时读不到 */ }
+  const rows = {};
+  for (const [key, r] of Object.entries(cache.recs)) {
+    const date = localDate(r.t);
+    if (date < keepAfter) { delete cache.recs[key]; continue; }
+    const row = rows[`${date}|${r.model}`] || (rows[`${date}|${r.model}`] = { date, model: r.model, cwd: DESKTOP_CWD, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+    for (const n of ['input', 'output', 'cacheRead', 'cacheWrite']) row[n] += r[n];
+  }
+  try {
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    writeCacheJson(cacheFile, cache);
+  } catch {}
+  return Object.values(rows);
+}
+
 // 配额降级链：直连（本机令牌有效才试）→ 日志兜底（仅当账单周期未结束）→ 抛错。
 // 令牌已过期/没有 → 不发必败的请求，直接走日志兜底；都没有时抛出能说明原因的错误。
 const defaultChainDeps = { authObj: readAuthObj, fetchDirect, fetchFromLog };
@@ -286,7 +337,7 @@ export async function quotaChain(d = defaultChainDeps) {
 
 export function createGrokAdapter({ archive } = {}) {
   const gate = staleGate(60_000, 30 * 60_000, () => quotaChain());
-  const rowsCache = swr(5 * 60_000, async () => scan({ archive }));
+  const rowsCache = swr(5 * 60_000, async () => [...scan({ archive }), ...scanDesktop()]); // 终端版 + 桌面版
   let lastOk = 0, lastLatency = 0;
 
   return {
