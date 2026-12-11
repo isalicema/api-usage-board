@@ -27,7 +27,7 @@ usage-board.js（store + 轮询 + 告警推导 + localStorage 历史 + 渲染）
 
 | 渠道 | 配额 | Token 序列 |
 |---|---|---|
-| Claude Code | **官方直连（主）**：`GET https://api.anthropic.com/api/oauth/usage`（需 `anthropic-beta: oauth-2025-04-20` 头；未公开接口，可能漂移）。凭证：env `CLAUDE_CODE_OAUTH_TOKEN` → `~/.claude/.credentials.json` → Keychain（`Claude Code-credentials`，hex 先解码）。**回退**：ccusage blocks/daily 估算。都不通 → offline。不做 token 刷新写回（与 CLI 并发写回有 refresh_token 轮换冲突风险），仅 401 重读凭证重试一次 | **本地增量扫描** `~/.claude/projects/*/*.jsonl` 及子智能体日志 `~/.claude/projects/*/<会话id>/subagents/agent-*.jsonl`（Explore/搜网页等后台小模型的独立消耗，不在主会话文件里，message.id 不重叠）：`type=="assistant"` 记录的 `message.usage`，按 `message.id` 去重，过滤 `model=="<synthetic>"`，cwd 取记录的 `cwd` 字段。**可选历史回补**：本地 jsonl 会被 Claude Code 自身的清理策略删掉早期记录；`claude.mjs` 支持从 `server/data/claude-feb-backfill.json`（文件名/路径硬编码，不进 git）合入补充行，标 `bf:1` 免于扫描窗口裁剪，读不到文件时静默跳过；`{ rows: [{date, model, input, output, cacheRead, cacheWrite}] }` 格式，字段含义见文件自带的 `_comment` |
+| Claude Code | **官方直连（主）**：`GET https://api.anthropic.com/api/oauth/usage`（需 `anthropic-beta: oauth-2025-04-20` 头；未公开接口，可能漂移）。凭证：env `CLAUDE_CODE_OAUTH_TOKEN` → `~/.claude/.credentials.json` → Keychain（`Claude Code-credentials`，hex 先解码）。**回退**：本地加权估算（`server/claude-quota.mjs`，见下）。都不通 → offline。不做 token 刷新写回（与 CLI 并发写回有 refresh_token 轮换冲突风险），仅 401 重读凭证重试一次 | **本地增量扫描** `~/.claude/projects/*/*.jsonl` 及子智能体日志 `~/.claude/projects/*/<会话id>/subagents/agent-*.jsonl`（Explore/搜网页等后台小模型的独立消耗，不在主会话文件里，message.id 不重叠）：`type=="assistant"` 记录的 `message.usage`，按 `message.id` 去重，过滤 `model=="<synthetic>"`，cwd 取记录的 `cwd` 字段；扫描同时累计 UTC 小时桶供配额兜底使用。**可选历史回补**：本地 jsonl 会被 Claude Code 自身的清理策略删掉早期记录；`claude.mjs` 支持从 `server/data/claude-feb-backfill.json`（文件名/路径硬编码，不进 git）合入补充行，标 `bf:1` 免于扫描窗口裁剪，读不到文件时静默跳过；`{ rows: [{date, model, input, output, cacheRead, cacheWrite}] }` 格式，字段含义见文件自带的 `_comment` |
 | Codex | **官方直连（主）**：`GET https://chatgpt.com/backend-api/wham/usage`（headers：`originator: Codex Desktop`、`OAI-Product-Sku: CODEX`）。凭证：`~/.codex/auth.json` 的 `tokens.access_token`。窗口 ≤12h→5小时，否则→7天。**回退**：rollout jsonl 尾部 `rate_limits` | rollout jsonl 的 `token_count` 事件 `payload.info.last_token_usage`（turn 增量；权威量=input−cached+output）；model/cwd 取 `turn_context` 事件。Codex 会把不活跃的老会话压成 `.jsonl.zst`，也会在你恢复这些会话时解压回 `.jsonl` 继续追加：压缩副本整份读一次并记下解压后字节数，之后同名 `.jsonl` 重新出现就从该偏移接着读（既不重读也不跳过） |
 | Kimi Code | `GET https://api.kimi.com/coding/v1/usages`（复数，单数 404）。Bearer 读 `~/.kimi-code/credentials/kimi-code.json`。token 15 分钟过期：401 重读凭证重试一次，失败走 stale；offline 必带原因（未安装/未登录/凭证过期，`offlineNote()`） | `session_index.jsonl` → `agents/*/wire.jsonl` 里 `usage.record` + `usageScope=="turn"`；cwd 取 session 的 `workDir` |
 | DeepSeek | `GET https://api.deepseek.com/user/balance`，key 手解 `~/.dsh/.credentials.yaml` | `~/.dsh/sessions/**/session.jsonl.zstd`（`zstd -dc`），`chunk.type=="usage"` |
@@ -42,6 +42,23 @@ usage-board.js（store + 轮询 + 告警推导 + localStorage 历史 + 渲染）
 是否存在——目录都不存在（从没跑过这个工具）直接返 `unconfigured`（灰色，不进告警横幅）；
 目录存在但请求失败才是真的 `offline`（红色，进告警横幅，且必带原因）。两者不能混，
 否则没装的工具会被误报成"服务离线"。
+
+## Claude 本地加权配额估算（`server/claude-quota.mjs`）
+
+官方 OAuth 直连不可用时，不再起 `npx ccusage` 子进程，而是复用 `claude.mjs` 增量扫描出的
+UTC 小时桶（`claude-scan.json` 的 `hours`，与按日 Token 行同一次扫描、1 分钟 TTL）：
+
+- **统一权重**：按 `config.json` 的 `modelPrices` 刊例价折算等效美元，同时体现模型价差
+  （Opus / Sonnet / Haiku）与 token 类型价差（output ≈ 5×input，cacheWrite ≈ 1.25×，
+  cacheRead ≈ 0.05~0.1×），避免原始 token 计数把缓存读和输出等权、或被历史高用量周稀释到不动。
+- **窗口重建**：5 小时块按「首个消息所在 UTC 整点起 5 小时」重建；7 天窗口用双指针求滚动
+  7×24h 加权成本。
+- **预算校准**：套餐真实上限并非固定常数。官方直连成功时自动用「当前窗口加权成本 ÷ 官方
+  usedPct」反推预算，写入 `server/data/claude-quota-calibration.json`（不进 git，30 天过期；
+  同一周窗口内沿用官方重置倒计时，跨周退化为滚动 7×24h 并沿用预算）。也可在 Claude Code 里
+  输入 `/usage` 查看百分比后手动校准：`node server/tools/claude-calibrate.mjs --5h 12 --7d 34`
+  （`--show` 查看、`--clear` 清除，运行中的看板 ≤1 分钟热加载）。无有效锚点时退回「加权历史
+  峰值」先验，副标注明「待官方校准」。
 
 ## 项目维度（GET /api/by-project）
 
@@ -73,7 +90,7 @@ QuotaDot（Claude/Codex 直连的出处）、CodexIsland、aiquokka、llmquota �
 
 ## 缓存与性能
 
-- 每渠道 SWR 缓存：quota 60s；token 序列 5–10min；ccusage 10min。过期先返旧数据、后台异步刷新
+- 每渠道 SWR 缓存：quota 60s；token 序列 1–10min（Claude 与配额兜底共用 1 分钟增量扫描）。过期先返旧数据、后台异步刷新
 - codex/kimi/claude/grok 日志做**增量扫描**：按 path+size 记录解析 offset，持久化到
   `server/.cache/*.json`（不进 git），按各渠道的扫描窗口（95～110 天，`AUB_SCAN_DAYS` 可覆盖）滚动。codex 单文件最大 500M+，分块（16MB）读取；
   `.jsonl.zst`（Codex 压缩的老会话）流式解压读取，解压总字节数必须等于 zstd 帧头声明的大小（Node 对被截断的 zstd 输入不报错、只少吐数据）

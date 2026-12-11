@@ -39,7 +39,7 @@ const adapters = [
   createGeminiAdapter(),
 ];
 
-// 启动即后台预热（首次 ccusage/全量扫描很慢，预热期间渠道返回 offline/暂缺，不阻塞响应）
+// 启动即后台预热（首次全量扫描较慢，预热期间渠道返回 offline/暂缺，不阻塞响应）
 for (const a of adapters) a.warm?.();
 
 // ---------- API 组合 ----------
