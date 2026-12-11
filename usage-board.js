@@ -449,7 +449,7 @@ function renderQuota() {
         block.appendChild(line);
       }
     } else {
-      // 副标题：取用量最高的窗口描述状态；渠道可带 note（如 Claude「限额为 ccusage 估算」）
+      // 副标题：取用量最高的窗口描述状态；渠道可带 note（如 Claude「本地加权估算 · 已按官方读数校准」）
       const w = worstWindow(ch);
       let sub, subCls = 'ch-sub';
       if (!w) {
