@@ -1,6 +1,8 @@
 // adapters/antigravity.mjs — Antigravity（agy）渠道：配额 + 本地 Token 序列
 // 配额：① 正在运行的 Antigravity hub（桌面版必有）在 ~/.gemini/<产品>/daemon/hub_*.json 写了端口与 CSRF
 //       令牌，带 x-codeium-csrf-token POST RetrieveUserQuotaSummary，毫秒级、不起进程；
+//       请求体必须带 {"forceRefresh":true}：hub 默认返回内存里缓存的上次结果（可能滞后数分钟），
+//       桌面客户端 Usage 弹窗会带 forceRefresh:true 实时向 Google 拉取，不带就会与客户端读数不一致。
 //       ② 没有 hub、只有命令行 agy 在跑时，退回 agy -p /usage --output-format json（只读、不发模型 prompt），
 //       每次约 9 秒并留下一个新 cli-*.log，所以至少隔 PRINT_MIN_INTERVAL 才真正跑一次。
 //       hub 与 agy 都不在 → dormant（灰 pill「未运行」，不进告警横幅）；在跑但读取失败 → 有 24 小时内的旧快照
@@ -96,8 +98,8 @@ export async function fetchQuotaFromHub(dirs = DAEMON_DIRS) {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': token },
-          body: '{}',
-          signal: AbortSignal.timeout(1500),
+          body: '{"forceRefresh":true}', // 与客户端弹窗一致实时拉取；gate 60s 才调一次，频率很低
+          signal: AbortSignal.timeout(4000), // 实时回源 Google 实测约 0.5~0.7s，给网络抖动留余量
         },
       );
       if (!res.ok) continue;
