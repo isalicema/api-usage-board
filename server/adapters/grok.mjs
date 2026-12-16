@@ -1,9 +1,13 @@
-// adapters/grok.mjs — Grok Build 渠道（Grok CLI / SuperGrok 额度；id 仍为 grok，不是 Cursor 里的 Grok Bot）
-// 配额直连：GET https://cli-chat-proxy.grok.com/v1/billing?format=credits
-//   （Bearer = ~/.grok/auth.json 的 entry.key JWT；只读不刷新——xAI 轮换 refresh token，
-//   多客户端刷新会互顶）。creditUsagePercent 为 0 时字段省略（proto3 隐式存在）：用 /v1/settings 的
-//   subscription_tier_display 区分「付费档 0%」与「免费档」——付费档且账单周期正在进行 → 缺省按 0% 显示；
-//   免费档才走下面的 429 日志近似。请求带 x-xai-token-auth: xai-grok-cli（CLI 自己的头，缺它同一路径可能返回企业额度表单）。
+// adapters/grok.mjs — Grok Build 渠道（Grok CLI / 桌面客户端 / SuperGrok 额度；id 仍为 grok，不是 Cursor 里的 Grok Bot）
+// 配额直连（双凭证识别，见 pickGrokCredentials）：
+//   ① cursor::session（Grok Build 桌面客户端与 2.x 新版 CLI 共用 ~/.grok/auth.json 里的长期登录态，
+//      issuer=cursor.com，约 60 天）：POST https://api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus
+//      读 SuperGrok 7 天池（旧 cli-chat-proxy 接口不认这个 key，会 401，不能误判成登录过期）；
+//   ② https://auth.x.ai::*（旧版 xAI 登录，约 6 小时有效）：GET https://cli-chat-proxy.grok.com/v1/billing?format=credits
+//      （Bearer = entry.key JWT；只读不刷新——xAI 轮换 refresh token，多客户端刷新会互顶）。
+//      creditUsagePercent 为 0 时字段省略（proto3 隐式存在）：用 /v1/settings 的
+//      subscription_tier_display 区分「付费档 0%」与「免费档」——付费档且账单周期正在进行 → 缺省按 0% 显示；
+//      免费档才走下面的 429 日志近似。请求带 x-xai-token-auth: xai-grok-cli（CLI 自己的头，缺它同一路径可能返回企业额度表单）。
 //   兜底：直连失败读 ~/.grok/logs/unified.jsonl 最新「billing: fetched credits config」。
 // Token 序列：~/.grok/sessions/*/*/updates.jsonl。
 //   优先用每轮结束（turn_completed）的 params.update.usage：逐轮增量、按模型分；inputTokens 含缓存读写
@@ -27,32 +31,65 @@ const HOME = os.homedir();
 const GROK_DIR = path.join(HOME, '.grok');
 const CACHE_FILE = fileURLToPath(new URL('../.cache/grok-scan.json', import.meta.url));
 const BILLING_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits';
+const SAND_URL = 'https://api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus';
 const SCAN_DAYS = Number(process.env.AUB_SCAN_DAYS) || 95; // 覆盖热力图 84 天 + 余量
 
-function readToken() {
-  try {
-    const j = JSON.parse(fs.readFileSync(path.join(GROK_DIR, 'auth.json'), 'utf8'));
-    for (const k of Object.keys(j)) {
-      if (j[k]?.key) return j[k].key;
-    }
-  } catch {}
-  return null;
+// 从 auth.json 挑出可用凭证：Grok Build 合并后，桌面客户端与新版 CLI 共用 cursor::session（长期），
+// 旧版登录是 https://auth.x.ai::*（约 6 小时）。不能再「取第一个 key 就用」——拿 cursor::session 去敲
+// 旧 xAI billing 会 401；两种凭证按 cursor 优先排序，已过期的跳过。
+export function pickGrokCredentials(authObj, now = Date.now()) {
+  const candidates = [];
+  let anyExpired = false;
+  if (!authObj || typeof authObj !== 'object') return { candidates, anyExpired };
+  const isCursor = (k, v) => k === 'cursor::session' || /cursor\.com|cursor\.sh/i.test(`${v.oidc_issuer || ''} ${v.api_origin || ''}`);
+  const entries = Object.keys(authObj)
+    .filter((k) => authObj[k] && typeof authObj[k].key === 'string' && authObj[k].key)
+    .map((k) => ({ k, v: authObj[k], cursor: isCursor(k, authObj[k]) }));
+  entries.sort((a, b) => (a.cursor ? 0 : 1) - (b.cursor ? 0 : 1));
+  for (const e of entries) {
+    const exp = Date.parse(e.v.expires_at);
+    if (Number.isFinite(exp) && exp <= now) { anyExpired = true; continue; }
+    candidates.push({ kind: e.cursor ? 'cursor' : 'xai', key: e.v.key, expiresAt: Number.isFinite(exp) ? exp : null });
+  }
+  return { candidates, anyExpired };
 }
 
-// 本机令牌状态：auth.json 里的 expires_at 已过 → 'expired'。Grok 令牌约 6 小时有效，由 CLI 在使用时续期；
-// 过期的令牌请求必然 401（或在网络不好时白等 12 秒超时），所以直接跳过，不再每轮浪费一次请求。
+// 本机令牌状态：有任一未过期凭证 → 'ok'；有凭证但全过期 → 'expired'；没有 → 'none'。
 export function localTokenState(authObj, now = Date.now()) {
-  if (!authObj) return 'none';
-  for (const k of Object.keys(authObj)) {
-    if (authObj[k] && authObj[k].key) {
-      const exp = Date.parse(authObj[k].expires_at);
-      return isFinite(exp) && exp < now ? 'expired' : 'ok';
-    }
-  }
-  return 'none';
+  const { candidates, anyExpired } = pickGrokCredentials(authObj, now);
+  if (candidates.length) return 'ok';
+  return anyExpired ? 'expired' : 'none';
 }
 function readAuthObj() {
   try { return JSON.parse(fs.readFileSync(path.join(GROK_DIR, 'auth.json'), 'utf8')); } catch { return null; }
+}
+
+// GetSandUsageStatus 回包 → SuperGrok 7 天池（camelCase / snake_case 兼容；与 Grok Bot 同一接口）。
+// 付费池保留 1 位小数（如 70.2%）；明确套餐不含时抛错，绝不把「不含」显示成 0%。
+export function parseSandUsage(j, now = Date.now()) {
+  const pick = (o, camel) => o[camel] ?? o[camel.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase())];
+  const pooled = pick(j, 'usesPooledEnterpriseAllowance');
+  const zero = pick(j, 'includedLimitZero');
+  const nonZero = pick(j, 'hasNonZeroIncludedLimit');
+  const pct = pick(j, 'usagePercent');
+  if (pooled === true) throw new Error('grok sand: 组织共享额度，无个人份额');
+  if (zero === true || (nonZero != null && nonZero !== true)) throw new Error('grok sand: 当前套餐不含 SuperGrok 额度');
+  const used = Number(pct);
+  if (pct == null || !Number.isFinite(used)) throw new Error('grok sand: 回包缺少 usagePercent');
+  const resetMs = Date.parse(pick(j, 'nextResetTimestampUtc') || '');
+  const startMs = Date.parse(pick(j, 'currentPeriodStart') || '');
+  const resetInSec = Number.isFinite(resetMs) ? Math.max(0, Math.round((resetMs - now) / 1000)) : null;
+  return {
+    windows: [{
+      label: '7天', windowSec: 7 * 86400,
+      usedPct: Math.min(100, Math.max(0, Math.round(used * 10) / 10)),
+      timePct: Number.isFinite(startMs) && Number.isFinite(resetMs) && resetMs > startMs
+        ? Math.min(100, Math.round(((now - startMs) / (resetMs - startMs)) * 100)) : null,
+      resetInSec,
+    }],
+    source: 'direct',
+    note: 'SuperGrok 订阅',
+  };
 }
 
 function mapConfig(config) {
@@ -137,10 +174,18 @@ export function interpretBilling(config, tier, now = Date.now(), freeFn = readFr
   return { windows: [w], source: 'direct', note: 'free 额度接口未暴露，以客户端提示为准' };
 }
 
-async function fetchDirect() {
-  const token = readToken();
-  if (!token) throw new Error('no grok credentials');
-  const H = { Authorization: `Bearer ${token}`, ...GROK_HDR };
+async function fetchWithCredential(cred) {
+  if (cred.kind === 'cursor') {
+    const res = await fetch(SAND_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cred.key}`, 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1' },
+      body: '{}',
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) throw new Error(`grok sand HTTP ${res.status}`);
+    return parseSandUsage(await res.json());
+  }
+  const H = { Authorization: `Bearer ${cred.key}`, ...GROK_HDR };
   const res = await fetch(BILLING_URL, { headers: H, signal: AbortSignal.timeout(12_000) });
   if (!res.ok) throw new Error(`grok billing HTTP ${res.status}`);
   const j = await res.json();
@@ -151,6 +196,17 @@ async function fetchDirect() {
     if (sres.ok) { const sj = await sres.json(); tier = sj.subscription_tier_display || sj.subscriptionTierDisplay || null; }
   } catch { /* 档位取不到不致命：按未知档位处理 */ }
   return interpretBilling(j.config, tier);
+}
+
+async function fetchDirect() {
+  const { candidates } = pickGrokCredentials(readAuthObj());
+  if (!candidates.length) throw new Error('no grok credentials');
+  let lastErr = null;
+  for (const cred of candidates) {
+    try { return await fetchWithCredential(cred); }
+    catch (e) { lastErr = e; }
+  }
+  throw lastErr;
 }
 
 function fmtK(n) { return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n); }
@@ -373,10 +429,11 @@ export function createGrokAdapter({ archive } = {}) {
 // 注：目录不存在的情况在 quota() 里已提前拦截为 unconfigured，这里只处理「装了但读失败」
 export function offlineNote(e) {
   const msg = e?.message || '';
-  if (msg === 'no grok credentials') return '未登录 grok CLI（无有效凭证），客户端登录后自动采集';
-  if (msg === 'local grok token expired') return '令牌已过期（约 6 小时有效，由 Grok Build 在使用时续期），使用一次 Grok Build 即可恢复';
+  if (msg.startsWith('grok sand: ')) return msg.slice('grok sand: '.length);
+  if (msg === 'no grok credentials') return '未登录 Grok Build（无有效凭证），在客户端或 CLI 登录后自动采集';
+  if (msg === 'local grok token expired') return '登录已过期，在 Grok Build 客户端或 CLI 重新登录后自动恢复';
   const m = msg.match(/HTTP (\d+)/);
-  if (m && (m[1] === '401' || m[1] === '403')) return '凭证已过期，在 Grok Build 客户端重新登录后自动恢复';
-  if (m) return `billing 接口返回 HTTP ${m[1]}，重试中`;
-  return 'billing 接口不可达（网络/超时），重试中';
+  if (m && (m[1] === '401' || m[1] === '403')) return '凭证已过期，在 Grok Build 客户端或 CLI 重新登录后自动恢复';
+  if (m) return `配额接口返回 HTTP ${m[1]}，重试中`;
+  return '配额接口不可达（网络/超时），重试中';
 }
