@@ -15,12 +15,19 @@ const groups = [
   { displayName: 'Claude and GPT models', buckets: [{ window: '5h', remainingFraction: 1 }] },
 ];
 
-// 本地假 hub：没有正确令牌就 401，和真机行为一致
+// 本地假 hub：没有正确令牌就 401；必须带 forceRefresh:true（否则 hub 返回的是缓存旧配额，与客户端弹窗不一致）
 let hits = 0;
 const server = http.createServer((req, res) => {
   hits++;
   if (req.headers['x-codeium-csrf-token'] !== TOKEN) { res.writeHead(401); return res.end('{"code":"unauthenticated"}'); }
-  res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ response: { groups } }));
+  let raw = '';
+  req.on('data', (c) => { raw += c; });
+  req.on('end', () => {
+    let body = {};
+    try { body = JSON.parse(raw || '{}'); } catch {}
+    if (body.forceRefresh !== true) { res.writeHead(400); return res.end('{"code":"invalid_argument","message":"forceRefresh required"}'); }
+    res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ response: { groups } }));
+  });
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const goodPort = server.address().port;
